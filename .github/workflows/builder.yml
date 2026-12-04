@@ -1,4 +1,4 @@
-name: Repository Build
+name: Repository Builders
 
 on:
   schedule:
@@ -22,13 +22,13 @@ on:
       publish_branch:
         description: "Branch target untuk mempublikasikan repo Pacman (default: pacman-repo)"
         required: false
-        default: "pacman-repo"
+        default: "radova-repo"
 
 permissions:
   contents: write
 
 jobs:
-  build-pacman-repo:
+  build-radova-repo:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout target repository
