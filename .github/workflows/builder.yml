@@ -78,8 +78,8 @@ jobs:
               json.dump(repos, out_json, indent=2)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"source_files_count={len(source_files)}\\n")
-              out.write(f"repo_count={len(repos)}\\n")
+              out.write(f"source_files_count={len(source_files)}\n")
+              out.write(f"repo_count={len(repos)}\n")
 
           print(f"Loaded {len(repos)} source repo(s) from {source_files}", flush=True)
           EOF
@@ -217,18 +217,18 @@ jobs:
               if e.code != 404:
                   raise
 
-          sources_md = "\\n".join(
+          sources_md = "\n".join(
               f"- `{r['upstream_repo']}` (`{r['source_file']}`): tag `{r['tag_name']}` via `{r['source']}` ([release]({r['html_url']}))"
               for r in resolved_list
           )
-          assets_md = "\\n".join(
+          assets_md = "\n".join(
               f"- `{a['name']}` ({a['size']} bytes) dari `{a['upstream_repo']}`"
               for a in all_assets
           ) or "- *(Tidak ada aset release yang cocok)*"
 
           formatted_body = (
-              f"### Sumber Repository\\n{sources_md}\\n\\n"
-              f"### Aset Paket Arch Linux\\n{assets_md}"
+              f"### Sumber Repository\n{sources_md}\n\n"
+              f"### Aset Paket Arch Linux\n{assets_md}"
           )
 
           with open("release_assets/resolved_sources.json", "w", encoding="utf-8") as rf:
@@ -237,14 +237,14 @@ jobs:
               json.dump(all_assets, af, indent=2)
 
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-              out.write(f"tag_name={release_tag}\\n")
-              out.write(f"release_name={release_title}\\n")
-              out.write(f"prerelease={'true' if primary['prerelease'] else 'false'}\\n")
-              out.write(f"already_exists={'true' if already_exists else 'false'}\\n")
-              out.write(f"asset_count={len(all_assets)}\\n")
-              out.write("body<<EOF_BODY\\n")
-              out.write(formatted_body + "\\n")
-              out.write("EOF_BODY\\n")
+              out.write(f"tag_name={release_tag}\n")
+              out.write(f"release_name={release_title}\n")
+              out.write(f"prerelease={'true' if primary['prerelease'] else 'false'}\n")
+              out.write(f"already_exists={'true' if already_exists else 'false'}\n")
+              out.write(f"asset_count={len(all_assets)}\n")
+              out.write("body<<EOF_BODY\n")
+              out.write(formatted_body + "\n")
+              out.write("EOF_BODY\n")
 
           print(f"Release tag: {release_tag} | Exists: {already_exists} | Assets: {len(all_assets)}", flush=True)
           EOF
@@ -324,7 +324,7 @@ jobs:
               lines.append(f"{a['name']} | {a['size']} bytes | repo={a['upstream_repo']} | {domain_server_url}/{a['name']}")
 
           with open("release_assets/repo-sources.txt", "w", encoding="utf-8") as tf:
-              tf.write("\\n".join(lines) + "\\n")
+              tf.write("\n".join(lines) + "\n")
 
           print(f"Wrote release_assets/repo-sources.txt with domain URL: {domain_server_url}", flush=True)
           EOF
@@ -358,7 +358,7 @@ jobs:
             for p in "${pkgs[@]}"; do
               base="$(basename "$p")"
               mkdir -p "$WORK_TMP/${base%%.pkg.tar*}"
-              printf "%%FILENAME%%\\n%s\\n\\n%%CSIZE%%\\n%s\\n" "$base" "$(stat -c%s "$p")" > "$WORK_TMP/${base%%.pkg.tar*}/desc"
+              printf "%%FILENAME%%\n%s\n\n%%CSIZE%%\n%s\n" "$base" "$(stat -c%s "$p")" > "$WORK_TMP/${base%%.pkg.tar*}/desc"
             done
             tar -czf "$PKG_DIR/${REPO_NAME}.db.tar.gz" -C "$WORK_TMP" .
             rm -rf "$WORK_TMP"
@@ -425,7 +425,7 @@ jobs:
                           filename = lines[i + 1].strip()
                           break
                   if filename and "%URL%" not in content:
-                      content = content.rstrip() + f"\\n%URL%\\n{domain_base_url}/{filename}\\n"
+                      content = content.rstrip() + f"\n%URL%\n{domain_base_url}/{filename}\n"
                       with open(desc_path, "w", encoding="utf-8") as df:
                           df.write(content)
 
@@ -461,9 +461,3 @@ jobs:
             echo "No changes to commit on $PUBLISH_BRANCH"
           fi
           rm -rf "$WORK_DIR"
-
-
-with open("builder-v2.yml", "w", encoding="utf-8") as f:
-    f.write(workflow_yaml.lstrip())
-
-print("Saved builder-v2.yml")
