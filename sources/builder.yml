@@ -1,0 +1,447 @@
+name: Full Pacman Release Repository Sync
+
+on:
+  schedule:
+    # Cek rilis baru setiap 6 jam
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: "Opsional: kosongkan untuk ambil rilis otomatis terbaru dari repo sumber"
+        required: false
+        type: string
+      repo_name:
+        description: "Nama database Pacman (tanpa ekstensi, default: custom)"
+        required: false
+        default: "custom"
+        type: string
+      asset_pattern:
+        description: "Opsional: filter nama file paket (contoh: *.pkg.tar.zst atau kosongkan untuk semua aset)"
+        required: false
+        type: string
+      publish_branch:
+        description: "Branch target untuk mempublikasikan repo Pacman (default: pacman-repo)"
+        required: false
+        default: "pacman-repo"
+
+permissions:
+  contents: write
+
+jobs:
+  build-pacman-repo:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Load source repositories from sources/*.txt
+        id: load_sources
+        run: |
+          python - <<'EOF'
+          import glob
+          import json
+          import os
+          import re
+
+          source_files = sorted(glob.glob("sources/*.txt"))
+          repos = []
+          seen = set()
+
+          for path in source_files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  for raw_line in fh:
+                      line = raw_line.strip()
+                      if not line or line.startswith("#") or line.startswith("---"):
+                          continue
+                      token = line.split("|", 1)[0].strip()
+                      if "=" in token and not token.startswith("http"):
+                          k, v = token.split("=", 1)
+                          if k.strip() == "SOURCE_REPO":
+                              token = v.strip()
+                      m = re.match(r"^(?:https?://github\.com/)?([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$", token)
+                      if m:
+                          repo_slug = m.group(1)
+                          if repo_slug not in seen:
+                              seen.add(repo_slug)
+                              repos.append({"repo": repo_slug, "source_file": path})
+
+          os.makedirs("release_assets", exist_ok=True)
+          with open("release_assets/source_repos.json", "w", encoding="utf-8") as out_json:
+              json.dump(repos, out_json, indent=2)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"source_files_count={len(source_files)}\n")
+              out.write(f"repo_count={len(repos)}\n")
+
+          print(f"Loaded {len(repos)} source repo(s) from {source_files}")
+          EOF
+
+      - name: Resolve releases & check target status
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag_name }}
+          ASSET_PATTERN: ${{ inputs.asset_pattern }}
+        run: |
+          python - <<'EOF'
+          import fnmatch
+          import json
+          import os
+          import urllib.error
+          import urllib.request
+
+          target_repo = os.environ["GITHUB_REPOSITORY"]
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+          asset_pattern = os.environ.get("ASSET_PATTERN", "").strip()
+
+          with open("release_assets/source_repos.json", encoding="utf-8") as sf:
+              source_repos = json.load(sf)
+
+          if not source_repos:
+              raise RuntimeError("Tidak ada repository sumber yang ditemukan di sources/*.txt")
+
+          headers = {
+              "Accept": "application/vnd.github+json",
+              "User-Agent": "arch-full-pacman-repo-sync",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          def fetch_json(url: str):
+              req = urllib.request.Request(url, headers=headers)
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read().decode("utf-8"))
+
+          def select_assets(assets: list):
+              selected = []
+              for a in assets or []:
+                  name = a.get("name", "")
+                  url = a.get("browser_download_url", "")
+                  if not name or not url:
+                      continue
+                  if asset_pattern and not fnmatch.fnmatch(name, asset_pattern):
+                      continue
+                  selected.append({"name": name, "url": url, "size": a.get("size", 0)})
+              return selected
+
+          def resolve_for_repo(upstream_repo: str):
+              if input_tag:
+                  rel = fetch_json(f"https://api.github.com/repos/{upstream_repo}/releases/tags/{input_tag}")
+                  return {
+                      "upstream_repo": upstream_repo,
+                      "tag_name": rel["tag_name"],
+                      "name": rel.get("name") or rel["tag_name"],
+                      "html_url": rel.get("html_url") or f"https://github.com/{upstream_repo}/releases/tag/{rel['tag_name']}",
+                      "body": rel.get("body") or "",
+                      "prerelease": bool(rel.get("prerelease", False)),
+                      "assets": select_assets(rel.get("assets", [])),
+                      "source": f"releases/tags/{input_tag}",
+                  }
+              try:
+                  rel = fetch_json(f"https://api.github.com/repos/{upstream_repo}/releases/latest")
+                  return {
+                      "upstream_repo": upstream_repo,
+                      "tag_name": rel["tag_name"],
+                      "name": rel.get("name") or rel["tag_name"],
+                      "html_url": rel.get("html_url") or f"https://github.com/{upstream_repo}/releases/tag/{rel['tag_name']}",
+                      "body": rel.get("body") or "",
+                      "prerelease": bool(rel.get("prerelease", False)),
+                      "assets": select_assets(rel.get("assets", [])),
+                      "source": "releases/latest",
+                  }
+              except urllib.error.HTTPError as e:
+                  if e.code != 404:
+                      raise
+
+              releases = fetch_json(f"https://api.github.com/repos/{upstream_repo}/releases?per_page=1")
+              if releases:
+                  rel = releases[0]
+                  tag = rel["tag_name"]
+                  return {
+                      "upstream_repo": upstream_repo,
+                      "tag_name": tag,
+                      "name": rel.get("name") or tag,
+                      "html_url": rel.get("html_url") or f"https://github.com/{upstream_repo}/releases/tag/{tag}",
+                      "body": rel.get("body") or "",
+                      "prerelease": bool(rel.get("prerelease", False)),
+                      "assets": select_assets(rel.get("assets", [])),
+                      "source": "releases?per_page=1",
+                  }
+
+              raise RuntimeError(f"Tidak ditemukan GitHub Release di {upstream_repo}")
+
+          resolved_list = []
+          all_assets = []
+          seen_asset_names = set()
+
+          for entry in source_repos:
+              item = resolve_for_repo(entry["repo"])
+              item["source_file"] = entry["source_file"]
+              resolved_list.append(item)
+              for a in item["assets"]:
+                  if a["name"] not in seen_asset_names:
+                      seen_asset_names.add(a["name"])
+                      all_assets.append({
+                          "name": a["name"],
+                          "url": a["url"],
+                          "size": a["size"],
+                          "upstream_repo": item["upstream_repo"],
+                          "tag_name": item["tag_name"],
+                      })
+
+          primary = resolved_list[0]
+          if len(resolved_list) == 1:
+              release_tag = primary["tag_name"]
+              release_title = primary["name"]
+          else:
+              tags_summary = ", ".join(f"{r['upstream_repo']}@{r['tag_name']}" for r in resolved_list)
+              release_tag = input_tag or f"sync-{primary['tag_name']}"
+              release_title = f"Pacman Repo Sync ({tags_summary})"
+
+          already_exists = False
+          try:
+              fetch_json(f"https://api.github.com/repos/{target_repo}/releases/tags/{release_tag}")
+              already_exists = True
+          except urllib.error.HTTPError as e:
+              if e.code != 404:
+                  raise
+
+          sources_md = "\n".join(
+              f"- `{r['upstream_repo']}` (`{r['source_file']}`): tag `{r['tag_name']}` via `{r['source']}` ([release]({r['html_url']}))"
+              for r in resolved_list
+          )
+          assets_md = "\n".join(
+              f"- `{a['name']}` ({a['size']} bytes) dari `{a['upstream_repo']}`"
+              for a in all_assets
+          ) or "- *(Tidak ada aset release yang cocok)*"
+
+          formatted_body = (
+              f"### Sumber Repository\n{sources_md}\n\n"
+              f"### Aset Paket Arch Linux\n{assets_md}"
+          )
+
+          with open("release_assets/resolved_sources.json", "w", encoding="utf-8") as rf:
+              json.dump(resolved_list, rf, indent=2)
+          with open("release_assets/assets.json", "w", encoding="utf-8") as af:
+              json.dump(all_assets, af, indent=2)
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"tag_name={release_tag}\n")
+              out.write(f"release_name={release_title}\n")
+              out.write(f"prerelease={'true' if primary['prerelease'] else 'false'}\n")
+              out.write(f"already_exists={'true' if already_exists else 'false'}\n")
+              out.write(f"asset_count={len(all_assets)}\n")
+              out.write("body<<EOF_BODY\n")
+              out.write(formatted_body + "\n")
+              out.write("EOF_BODY\n")
+
+          print(f"Release tag: {release_tag} | Exists: {already_exists} | Assets: {len(all_assets)}")
+          EOF
+
+      - name: Download release assets from source repositories
+        if: steps.resolve.outputs.already_exists == 'false' && steps.resolve.outputs.asset_count != '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python - <<'EOF'
+          import json
+          import os
+          import urllib.request
+
+          with open("release_assets/assets.json", encoding="utf-8") as af:
+              assets = json.load(af)
+
+          headers = {
+              "Accept": "application/octet-stream",
+              "User-Agent": "arch-full-pacman-repo-sync",
+          }
+          token = os.environ.get("GH_TOKEN", "").strip()
+          if token:
+              headers["Authorization"] = f"Bearer {token}"
+
+          for asset in assets:
+              dest_path = os.path.join("release_assets", asset["name"])
+              print(f"Downloading {asset['name']} from {asset['upstream_repo']} -> {dest_path}")
+              req = urllib.request.Request(asset["url"], headers=headers)
+              with urllib.request.urlopen(req, timeout=120) as resp, open(dest_path, "wb") as out_file:
+                  while True:
+                      chunk = resp.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      out_file.write(chunk)
+          EOF
+
+      - name: Write repo source info to repo-sources.txt
+        if: steps.resolve.outputs.already_exists == 'false'
+        env:
+          TARGET_REPO: ${{ github.repository }}
+          TAG_NAME: ${{ steps.resolve.outputs.tag_name }}
+          REPO_NAME: ${{ inputs.repo_name }}
+          PUBLISH_BRANCH: ${{ inputs.publish_branch }}
+        run: |
+          python - <<'EOF'
+          import json
+          import os
+
+          repo_name = (os.environ.get("REPO_NAME") or "custom").strip() or "custom"
+          publish_branch = (os.environ.get("PUBLISH_BRANCH") or "pacman-repo").strip() or "pacman-repo"
+          target_repo = os.environ["TARGET_REPO"]
+          tag_name = os.environ["TAG_NAME"]
+
+          with open("release_assets/resolved_sources.json", encoding="utf-8") as rf:
+              resolved_sources = json.load(rf)
+          with open("release_assets/assets.json", encoding="utf-8") as af:
+              assets = json.load(af)
+
+          lines = [
+              f"TARGET_REPO={target_repo}",
+              f"TAG={tag_name}",
+              f"PACMAN_DB_NAME={repo_name}",
+              f"PACMAN_RAW_URL=https://raw.githubusercontent.com/{target_repo}/{publish_branch}/{repo_name}",
+              f"PACMAN_RELEASE_URL=https://github.com/{target_repo}/releases/download/{tag_name}",
+              "--- SOURCES ---",
+          ]
+          for s in resolved_sources:
+              lines.append(f"{s['upstream_repo']} | file={s['source_file']} | tag={s['tag_name']} | url={s['html_url']}")
+
+          lines.append("--- PACKAGES ---")
+          for a in assets:
+              lines.append(f"{a['name']} | {a['size']} bytes | repo={a['upstream_repo']} | {a['url']}")
+
+          with open("release_assets/repo-sources.txt", "w", encoding="utf-8") as tf:
+              tf.write("\n".join(lines) + "\n")
+
+          print("Wrote release_assets/repo-sources.txt")
+          EOF
+
+      - name: Install pacman tooling if needed & build Pacman database
+        if: steps.resolve.outputs.already_exists == 'false'
+        env:
+          REPO_NAME: ${{ inputs.repo_name }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${REPO_NAME:-custom}"
+          PKG_DIR="release_assets"
+
+          if ! command -v repo-add >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq pacman-package-manager || true
+          fi
+
+          shopt -s nullglob
+          pkgs=("$PKG_DIR"/*.pkg.tar.*)
+
+          if command -v repo-add >/dev/null 2>&1 && [ "${#pkgs[@]}" -gt 0 ]; then
+            repo-add -n "$PKG_DIR/${REPO_NAME}.db.tar.gz" "${pkgs[@]}"
+            rm -f "$PKG_DIR/${REPO_NAME}.db" "$PKG_DIR/${REPO_NAME}.files" "$PKG_DIR/${REPO_NAME}.files.tar.gz"
+          else
+            echo "repo-add not found or no *.pkg.tar.* files present; packaging metadata archive fallback."
+            WORK_TMP="$(mktemp -d)"
+            cp "$PKG_DIR/repo-sources.txt" "$WORK_TMP/"
+            for p in "${pkgs[@]}"; do
+              base="$(basename "$p")"
+              mkdir -p "$WORK_TMP/${base%%.pkg.tar*}"
+              printf "%%FILENAME%%\n%s\n\n%%CSIZE%%\n%s\n" "$base" "$(stat -c%s "$p")" > "$WORK_TMP/${base%%.pkg.tar*}/desc"
+            done
+            tar -czf "$PKG_DIR/${REPO_NAME}.db.tar.gz" -C "$WORK_TMP" .
+            rm -rf "$WORK_TMP"
+          fi
+          ls -lh "$PKG_DIR/${REPO_NAME}.db.tar.gz"
+
+      - name: Create GitHub Release and upload assets
+        if: steps.resolve.outputs.already_exists == 'false'
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ steps.resolve.outputs.tag_name }}
+          name: ${{ steps.resolve.outputs.release_name }}
+          body: ${{ steps.resolve.outputs.body }}
+          prerelease: ${{ steps.resolve.outputs.prerelease == 'true' }}
+          draft: false
+          files: |
+            release_assets/*.pkg.tar.*
+            release_assets/*.db.tar.gz
+            release_assets/repo-sources.txt
+
+      - name: Publish Pacman DB & repo-sources.txt to branch for direct pacman sync
+        if: steps.resolve.outputs.already_exists == 'false'
+        env:
+          REPO_NAME: ${{ inputs.repo_name }}
+          PUBLISH_BRANCH: ${{ inputs.publish_branch }}
+          TAG_NAME: ${{ steps.resolve.outputs.tag_name }}
+          TARGET_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          REPO_NAME="${REPO_NAME:-custom}"
+          PUBLISH_BRANCH="${PUBLISH_BRANCH:-pacman-repo}"
+          TAG_NAME="${TAG_NAME}"
+          TARGET_REPO="${TARGET_REPO}"
+
+          WORK_DIR="$(mktemp -d)"
+          mkdir -p "$WORK_DIR/${REPO_NAME}"
+          cp "release_assets/${REPO_NAME}.db.tar.gz" "$WORK_DIR/${REPO_NAME}/${REPO_NAME}.db.tar.gz"
+          cp "release_assets/repo-sources.txt" "$WORK_DIR/${REPO_NAME}/repo-sources.txt"
+
+          python - <<'EOF'
+          import os
+          import shutil
+          import tarfile
+
+          db_path = os.path.join(os.environ["WORK_DIR"], os.environ["REPO_NAME"], f"{os.environ['REPO_NAME']}.db.tar.gz")
+          tag_name = os.environ["TAG_NAME"]
+          target_repo = os.environ["TARGET_REPO"]
+          release_base_url = f"https://github.com/{target_repo}/releases/download/{tag_name}"
+
+          extract_dir = os.path.join(os.environ["WORK_DIR"], "_db_extract")
+          os.makedirs(extract_dir, exist_ok=True)
+          with tarfile.open(db_path, "r:gz") as tf:
+              tf.extractall(extract_dir)
+
+          for root, _, files in os.walk(extract_dir):
+              if "desc" in files:
+                  desc_path = os.path.join(root, "desc")
+                  with open(desc_path, "r", encoding="utf-8") as df:
+                      content = df.read()
+                  lines = content.splitlines()
+                  filename = None
+                  for i, line in enumerate(lines):
+                      if line.strip() == "%FILENAME%" and i + 1 < len(lines):
+                          filename = lines[i + 1].strip()
+                          break
+                  if filename and "%URL%" not in content:
+                      content = content.rstrip() + f"\n%URL%\n{release_base_url}/{filename}\n"
+                      with open(desc_path, "w", encoding="utf-8") as df:
+                          df.write(content)
+
+          repacked_path = db_path + ".new"
+          with tarfile.open(repacked_path, "w:gz") as tf:
+              for entry in sorted(os.listdir(extract_dir)):
+                  tf.add(os.path.join(extract_dir, entry), arcname=entry)
+          shutil.move(repacked_path, db_path)
+          shutil.rmtree(extract_dir)
+          EOF
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git fetch origin "$PUBLISH_BRANCH" || true
+          if git show-ref --verify --quiet "refs/remotes/origin/$PUBLISH_BRANCH"; then
+            git checkout -B "$PUBLISH_BRANCH" "origin/$PUBLISH_BRANCH"
+          else
+            git checkout --orphan "$PUBLISH_BRANCH"
+            git rm -rf . >/dev/null 2>&1 || true
+          fi
+
+          mkdir -p "${REPO_NAME}"
+          cp "$WORK_DIR/${REPO_NAME}/${REPO_NAME}.db.tar.gz" "${REPO_NAME}/${REPO_NAME}.db.tar.gz"
+          cp "$WORK_DIR/${REPO_NAME}/repo-sources.txt" "${REPO_NAME}/repo-sources.txt"
+
+          git add "${REPO_NAME}/${REPO_NAME}.db.tar.gz" "${REPO_NAME}/repo-sources.txt"
+          if ! git diff --cached --quiet; then
+            git commit -m "chore(${REPO_NAME}): sync pacman db and repo-sources.txt for ${TAG_NAME}"
+            git push -u origin "$PUBLISH_BRANCH"
+          else
+            echo "No changes to commit on $PUBLISH_BRANCH"
+          fi
+          rm -rf "$WORK_DIR"
