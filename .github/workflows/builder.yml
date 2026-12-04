@@ -1,4 +1,4 @@
-name: Builder
+name: Repository Build
 
 on:
   schedule:
