@@ -13,7 +13,7 @@ on:
       repo_name:
         description: "Nama database Pacman (tanpa ekstensi, default: custom)"
         required: false
-        default: "custom"
+        default: "radova"
         type: string
       asset_pattern:
         description: "Opsional: filter nama file paket (contoh: *.pkg.tar.zst atau kosongkan untuk semua aset)"
